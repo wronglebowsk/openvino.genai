@@ -279,6 +279,10 @@ public:
     void remove_last_tokens(int n) {
         OPENVINO_ASSERT(n >= 0, "Number of tokens to remove must be greater than or equal to 0");
         OPENVINO_ASSERT(m_generated_ids.size() >= n, "Cannot remove more tokens than has been generated");
+        if (m_type == SequenceGroupType::EMBEDDINGS) {
+            OPENVINO_ASSERT(m_generated_ids_embeds.size() <= m_generated_ids.size(),
+                            "Generated embeddings count exceeds generated ids count");
+        }
         for (int i = 0; i < n; i++) {
             m_cumulative_log_prob -= m_generated_log_probs.back();
             m_generated_log_probs.pop_back();
@@ -288,9 +292,11 @@ public:
             }
         }
         if (m_type == SequenceGroupType::EMBEDDINGS) {
-            const size_t tokens_to_remove = static_cast<size_t>(n);
-            if (m_generated_ids_embeds.size() > m_generated_ids.size()) {
-                truncate_generated_ids_embeds(m_generated_ids_embeds.size() - m_generated_ids.size());
+            const size_t embeds_to_remove = m_generated_ids_embeds.size() > m_generated_ids.size()
+                                                ? (m_generated_ids_embeds.size() - m_generated_ids.size())
+                                                : 0;
+            if (embeds_to_remove > 0) {
+                truncate_generated_ids_embeds(embeds_to_remove);
             }
             if (!m_flat_position_ids.empty()) {
                 const size_t stored_tokens = m_flat_position_ids.size() / m_position_ids_dims;
@@ -302,7 +308,7 @@ public:
                         truncate_position_ids(std::min(total_stored - target_total, stored_tokens));
                     }
                 } else if (!m_has_gen_pos_base) {
-                    truncate_position_ids(std::min(tokens_to_remove, stored_tokens));
+                    truncate_position_ids(std::min(embeds_to_remove, stored_tokens));
                 }
             }
         }
@@ -544,6 +550,19 @@ public:
         }
     }
 
+    static size_t get_reduced_embedding_size(size_t embedding_size) {
+        return std::min(static_cast<size_t>(std::ceil(float(embedding_size) / m_embeddings_hash_calculation_stride)),
+                        m_embeddings_hash_max_num_values);
+    }
+
+    static void reduce_embedding_into(const float* embedding, size_t embedding_size, int64_t* dst) {
+        const size_t res_size = get_reduced_embedding_size(embedding_size);
+        for (size_t i = 0, idx = 0; idx < res_size; i += m_embeddings_hash_calculation_stride, idx++) {
+            dst[idx] = 0;
+            std::memcpy(&(dst[idx]), &(embedding[i]), sizeof(embedding[i]));
+        }
+    }
+
     static std::vector<int64_t> reduce_embedding(const float* embedding, size_t embedding_size) {
         return _reduce_embedding(embedding, embedding_size);
     }
@@ -619,8 +638,8 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     std::vector<float> m_input_embeds_flat;
     size_t m_prompt_len = 0;
     size_t m_hidden_size = 0;
-    size_t m_tail_digest_start_idx = 0;
-    std::vector<std::vector<int64_t>> m_tail_prompt_embed_digests;
+    size_t m_prompt_embed_digest_width = 0;
+    std::vector<int64_t> m_prompt_embed_digests_flat;
     std::function<void(const TokenIds&, std::vector<std::vector<float>>&, size_t)> m_lazy_embed_fn;
 
     std::optional<std::vector<int64_t>> m_token_type_ids;
@@ -1104,14 +1123,15 @@ public:
         return !m_input_embeds_flat.empty();
     }
 
-    size_t get_tail_digest_start_idx() const {
-        return m_tail_digest_start_idx;
+    size_t get_prompt_embed_digest_width() const {
+        return m_prompt_embed_digest_width;
     }
 
-    const std::vector<int64_t>& get_tail_prompt_embed_digest(size_t prompt_idx) const {
-        OPENVINO_ASSERT(prompt_idx >= m_tail_digest_start_idx &&
-                        prompt_idx - m_tail_digest_start_idx < m_tail_prompt_embed_digests.size());
-        return m_tail_prompt_embed_digests[prompt_idx - m_tail_digest_start_idx];
+    const int64_t* get_prompt_embed_digest_ptr(size_t prompt_idx) const {
+        OPENVINO_ASSERT(m_prompt_embed_digest_width > 0 &&
+                        (prompt_idx + 1) * m_prompt_embed_digest_width <= m_prompt_embed_digests_flat.size(),
+                        "Prompt embedding digest out of bounds for prompt_idx=", prompt_idx);
+        return m_prompt_embed_digests_flat.data() + prompt_idx * m_prompt_embed_digest_width;
     }
 
     void set_lazy_embedder(
@@ -1131,7 +1151,8 @@ public:
     }
 
     // Reclaims multi-hundred-MB / multi-GB prompt-only buffers once prompt prefill completes on a
-    // non-preemptible group while preserving all shape/feature metadata and tail prefix-hash digests.
+    // non-preemptible group while preserving all shape/feature metadata and compact flat prefix-hash
+    // digests for the entire prompt (~80 B/token, supporting arbitrary linear-attention intervals and MTP).
     void release_prompt_memory() {
         if (m_sequence_group_type != SequenceGroupType::EMBEDDINGS) {
             return;
@@ -1143,14 +1164,13 @@ public:
         m_ngram_embeddings = ov::Tensor();
 
         if (!m_input_embeds_flat.empty() && m_prompt_len > 256) {
-            constexpr size_t kMaxTailDigestTokens = 256;
-            const size_t keep_count = std::min(m_prompt_len, kMaxTailDigestTokens);
-            m_tail_digest_start_idx = m_prompt_len - keep_count;
-            m_tail_prompt_embed_digests.resize(keep_count);
-            for (size_t i = 0; i < keep_count; ++i) {
-                const size_t prompt_idx = m_tail_digest_start_idx + i;
-                m_tail_prompt_embed_digests[i] =
-                    Sequence::reduce_embedding(m_input_embeds_flat.data() + prompt_idx * m_hidden_size, m_hidden_size);
+            m_prompt_embed_digest_width = Sequence::get_reduced_embedding_size(m_hidden_size);
+            m_prompt_embed_digests_flat.resize(m_prompt_len * m_prompt_embed_digest_width);
+            for (size_t prompt_idx = 0; prompt_idx < m_prompt_len; ++prompt_idx) {
+                Sequence::reduce_embedding_into(
+                    m_input_embeds_flat.data() + prompt_idx * m_hidden_size,
+                    m_hidden_size,
+                    m_prompt_embed_digests_flat.data() + prompt_idx * m_prompt_embed_digest_width);
             }
             std::vector<float>().swap(m_input_embeds_flat);
         }

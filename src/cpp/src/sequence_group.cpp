@@ -71,8 +71,9 @@ size_t Sequence::_make_hash(size_t content_length, size_t block_size) {
                     auto embed = _reduce_embedding(prompt_data + idx * hidden_size, hidden_size);
                     content.insert(content.end(), embed.begin(), embed.end());
                 } else {
-                    const auto& digest = sequence_group->get_tail_prompt_embed_digest(idx);
-                    content.insert(content.end(), digest.begin(), digest.end());
+                    const int64_t* digest = sequence_group->get_prompt_embed_digest_ptr(idx);
+                    const size_t width = sequence_group->get_prompt_embed_digest_width();
+                    content.insert(content.end(), digest, digest + width);
                 }
             }
         }
