@@ -53,7 +53,7 @@ ov::genai::ModelsMap make_minimal_llava_models() {
 class TestInputsEmbedder : public ov::genai::InputsEmbedderLLaVA {
 public:
     explicit TestInputsEmbedder(const ov::genai::ModelsMap& models)
-        : ov::genai::InputsEmbedderLLaVA(make_config(), models, ov::genai::Tokenizer{}, {}, "CPU", {}) {}
+        : ov::genai::InputsEmbedderLLaVA(make_config(), ov::genai::VLMModelsMapSource(models, {}), ov::genai::Tokenizer{}, "CPU", {}) {}
 
     void set_prev_hist_length(size_t length) {
         m_prev_hist_length = length;
