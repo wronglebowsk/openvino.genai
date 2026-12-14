@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <openvino/openvino.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,10 @@ public:
     std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>>& get_request_queue();
     ov::Tensor infer(EmbeddingsRequest& req, const ov::Tensor& input_idx, bool return_remote_tensor=false);
     void infer_into(EmbeddingsRequest& req, const ov::Tensor& input_idx, ov::Tensor& dst_output);
+
+    // True when the remote tensor returned by infer(..., true) can be passed to other_compiled_model as is,
+    // i.e. both compiled models have a remote context on the same device.
+    bool is_remote_context_compatible(const ov::CompiledModel& other_compiled_model) const;
 
     const ov::RemoteContext& get_remote_context() const {
         return m_remote_context;
