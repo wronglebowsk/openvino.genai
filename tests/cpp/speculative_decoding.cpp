@@ -68,6 +68,20 @@ protected:
             return _can_publish_kv_only_completed_blocks();
         }
 
+        void trigger_idle_memory_release() {
+            _release_idle_memory();
+        }
+
+        size_t performed_idle_release_count() const {
+            return m_performed_idle_release_count;
+        }
+
+    protected:
+        void _perform_idle_memory_release() override {
+            ++m_performed_idle_release_count;
+        }
+
+        size_t m_performed_idle_release_count = 0;
     };
 
     class MtpPipelineTestInstance : public ContinuousBatchingPipeline::MtpDecodingImpl {
@@ -922,4 +936,18 @@ TEST_F(CBForSDTest, add_tokens__two_sequence) {
     ASSERT_NE(after.at(0).at(1).log_probs, before.at(0).at(1).log_probs);
     ASSERT_EQ(after.at(0).at(1).token_ids, tokens);
     ASSERT_EQ(after.at(0).at(1).log_probs, log_probs);
+}
+
+TEST_F(CBForSDTest, DefersIdleMemoryReleaseByDefaultForAllSpeculativeSubclasses) {
+    // ContinuousBatchingForSpeculativeDecodingImpl (and subclasses MTP/Eagle3/DFlash)
+    // must defer idle memory release by default so SpeculativeDecodingImpl::step() can
+    // run a single release only after both main and draft pipelines finish draining.
+    EXPECT_FALSE(m_pipeline.consume_idle_memory_release_pending());
+    m_pipeline.trigger_idle_memory_release();
+    EXPECT_EQ(m_pipeline.performed_idle_release_count(), 0u);
+    EXPECT_TRUE(m_pipeline.consume_idle_memory_release_pending());
+    EXPECT_FALSE(m_pipeline.consume_idle_memory_release_pending());
+
+    m_pipeline.release_idle_memory_now();
+    EXPECT_EQ(m_pipeline.performed_idle_release_count(), 1u);
 }

@@ -1404,7 +1404,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_free_non_running_reque
         }
     }
     if (freed_any && m_requests.empty()) {
-        _release_idle_memory();
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        if (m_awaiting_requests.empty()) {
+            _release_idle_memory();
+        }
     }
 }
 

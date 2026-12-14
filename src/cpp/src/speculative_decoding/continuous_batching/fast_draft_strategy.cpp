@@ -160,6 +160,9 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::SpeculativeDecodingImpl(con
     m_draft_pipeline = std::make_shared<ContinuousBatchingForSpeculativeDecodingImpl>(
         draft_model_desc.model, draft_model_tokenizer, draft_model_desc.generation_config,
         scheduler_configs.second, draft_device, draft_properties, false);
+    // Idle memory release is deferred by default on ContinuousBatchingForSpeculativeDecodingImpl
+    // (covering FastDraft, MTP, Eagle3, and DFlash) so SpeculativeDecodingImpl::step() triggers
+    // a single release only after both main and draft pipelines drain.
 
     m_perf_metrics = ov::genai::SDPerModelsPerfMetrics();
     m_draft_pipeline->raw_perf_metrics.m_inference_durations =  {{ MicroSeconds(0.0f) }};
@@ -285,6 +288,7 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
         // that could not run). A handle is dropped only after its request ended, since dropping it stops the request.
         // An ended draft request is no longer among the draft's generated requests, so it is dropped here even when
         // the main request finished in this step.
+        bool finished_any_draft = false;
         for (auto draft_it = m_draft_generations.begin(); draft_it != m_draft_generations.end();) {
             const uint64_t request_id = draft_it->first;
             const GenerationStatus draft_status = draft_it->second->get_status();
@@ -298,6 +302,7 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
             }
             m_draft_pipeline->finish_request(request_id);
             draft_it = m_draft_generations.erase(draft_it);
+            finished_any_draft = true;
         }
 
         // finish draft request if the generation was completed
@@ -307,9 +312,18 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
                 m_draft_pipeline->finish_request(request_id);
                 // remove draft_generation_handle from queue
                 m_draft_generations.erase(request_id);
+                finished_any_draft = true;
             }
             auto updated_seq_info = update_sequence_info[request_id];
             m_sd_metrics.update_draft_generated_len(request_id, updated_seq_info.inserted_tokens_cnt);
+        }
+        // Release idle allocator pages only after both main and draft pipelines have dropped
+        // finished requests and neither has pending/awaiting work left.
+        const bool main_idle_release_pending = m_main_pipeline->consume_idle_memory_release_pending();
+        const bool draft_idle_release_pending = m_draft_pipeline->consume_idle_memory_release_pending();
+        if ((main_idle_release_pending || draft_idle_release_pending || finished_any_draft) &&
+            !m_main_pipeline->has_non_finished_requests() && !m_draft_pipeline->has_non_finished_requests()) {
+            m_main_pipeline->release_idle_memory_now();
         }
         // A validation window runs in one forward, so the main model's step validated each of its windows in full.
         for (const auto& [request_id, window] : m_main_pipeline->get_validated_windows()) {

@@ -79,6 +79,16 @@ public:
     }
 
     void finish_request(int64_t request_id = -1);
+    void set_defer_idle_memory_release(bool defer) {
+        m_defer_idle_memory_release = defer;
+    }
+    bool consume_idle_memory_release_pending() {
+        return std::exchange(m_idle_memory_release_pending, false);
+    }
+    void release_idle_memory_now() {
+        m_idle_memory_release_pending = false;
+        _perform_idle_memory_release();
+    }
     void pull_awaiting_requests(bool is_pause_request = false);
     GeneratedRequests get_generated_requests();
     UpdateRequestResult update_request(uint64_t request_id,
@@ -213,6 +223,18 @@ public:
 protected:
     void finish_request(SequenceGroup::Ptr request);
     void _pull_awaiting_requests() override {};
+    void _release_idle_memory() override {
+        if (m_defer_idle_memory_release) {
+            m_idle_memory_release_pending = true;
+            return;
+        }
+        _perform_idle_memory_release();
+    }
+    virtual void _perform_idle_memory_release() {
+        ContinuousBatchingImpl::_release_idle_memory();
+    }
+    bool m_defer_idle_memory_release = true;
+    bool m_idle_memory_release_pending = false;
     bool _can_publish_kv_only_completed_blocks() const override {
         return false;
     }

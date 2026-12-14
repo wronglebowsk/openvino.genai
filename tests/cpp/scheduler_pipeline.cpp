@@ -202,6 +202,23 @@ protected:
             m_observed_request->get_sequences().front()->remove_last_tokens(2);
         }
 
+        GenerationHandle add_awaiting_test_request(uint64_t request_id,
+                                                   const std::vector<int64_t>& prompt,
+                                                   GenerationConfig config) {
+            ov::Tensor input_ids(ov::element::i64, ov::Shape{prompt.size()});
+            std::copy(prompt.begin(), prompt.end(), input_ids.data<int64_t>());
+            const auto request = std::make_shared<SequenceGroup>(request_id, input_ids, config);
+            {
+                std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+                m_awaiting_requests.push_back(request);
+            }
+            return std::make_shared<GenerationHandleImpl>(request->get_generation_stream(), config);
+        }
+
+        void set_allow_pull_awaiting(bool allow) {
+            m_allow_pull_awaiting = allow;
+        }
+
         const std::exception_ptr& get_candidate_failure() const {
             return m_candidate_failure;
         }
@@ -212,6 +229,12 @@ protected:
         }
 
     protected:
+        void _pull_awaiting_requests() override {
+            if (m_allow_pull_awaiting) {
+                ContinuousBatchingImpl::_pull_awaiting_requests();
+            }
+        }
+
         void _release_idle_memory() override {
             m_other_owners_at_idle_release.push_back(m_observed_request.use_count() - 1);
         }
@@ -234,6 +257,7 @@ protected:
         bool m_output_was_visible_at_candidate_commit = false;
         size_t m_processed_tokens_at_candidate_commit = 0;
         std::vector<long> m_other_owners_at_idle_release;
+        bool m_allow_pull_awaiting = true;
     };
 };
 
@@ -514,6 +538,26 @@ TEST_F(CBNotificationOrderingTest, IdleReleaseRunsAfterStepDropsFinishedRequests
         EXPECT_EQ(handle->get_status(), GenerationStatus::FINISHED);
         EXPECT_EQ(pipeline.other_owners_at_idle_release(), std::vector<long>({0}));
     }
+}
+
+TEST_F(CBNotificationOrderingTest, IdleReleaseSkipsWhenAwaitingRequestIsQueued) {
+    PipelineTestInstance pipeline;
+    GenerationConfig config = utils::get_greedy_config();
+    config.max_new_tokens = 1;
+    GenerationHandle first = pipeline.add_test_request(0, {1}, config);
+    // Simulate a request arriving in m_awaiting_requests after step()'s _pull_awaiting_requests().
+    pipeline.set_allow_pull_awaiting(false);
+    GenerationHandle second = pipeline.add_awaiting_test_request(1, {2}, config);
+
+    pipeline.step();
+
+    EXPECT_EQ(first->get_status(), GenerationStatus::FINISHED);
+    EXPECT_TRUE(pipeline.other_owners_at_idle_release().empty());
+
+    pipeline.set_allow_pull_awaiting(true);
+    pipeline.step();
+    EXPECT_EQ(second->get_status(), GenerationStatus::FINISHED);
+    EXPECT_EQ(pipeline.other_owners_at_idle_release(), std::vector<long>({0}));
 }
 
 TEST_F(CBNotificationOrderingTest, ChunkedEchoUsesRangeCapturedBeforeProcessedCounterUpdate) {
