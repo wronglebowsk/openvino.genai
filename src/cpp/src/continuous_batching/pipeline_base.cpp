@@ -19,7 +19,9 @@ std::unordered_map<std::string, ov::Tensor> deep_copy_tensors_map(
     dst.reserve(src.size());
     for (const auto& [name, tensor] : src) {
         ov::Tensor tensor_copy(tensor.get_element_type(), tensor.get_shape());
-        tensor.copy_to(tensor_copy);
+        if (tensor.get_size() > 0) {
+            tensor.copy_to(tensor_copy);
+        }
         dst.emplace(name, std::move(tensor_copy));
     }
     return dst;
@@ -749,6 +751,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     // Omni speech needs the exact prompt-token slice the Thinker consumed, but collecting it must
     // not force ChatHistory through the string path (which would misplace multimodal tokens).
     const bool capture_prompt_ids = omni_streamer ||
+                                    (m_inputs_embedder && m_inputs_embedder->has_ngram_embeddings()) ||
                                     std::any_of(sampling_params.begin(), sampling_params.end(),
                                                 [](const GenerationConfig& params) {
                                                     return params.return_omni_outputs ||
@@ -984,7 +987,8 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
         {
             CacheStateResetGuard cache_state_guard(m_inputs_embedder->get_cache_state());
             const bool capture_prompt_ids =
-                sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation();
+                sampling_params.is_prompt_lookup() || sampling_params.is_assisting_generation() ||
+                (m_inputs_embedder && m_inputs_embedder->has_ngram_embeddings());
             const size_t cache_size_before =
                 capture_prompt_ids ? m_inputs_embedder->get_cache_state().get_state().size() : 0;
 
