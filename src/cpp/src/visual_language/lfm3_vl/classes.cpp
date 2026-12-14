@@ -107,7 +107,7 @@ EncodedVideo VisionEncoderLFM3VL::encode_frames_with_config(const std::vector<ov
             }
         }
     }
-    CircularBufferQueueElementGuard<ov::InferRequest> guard(m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> guard(get_vision_encoder_queue());
     ov::InferRequest& encoder = guard.get();
     encoder.set_tensor("pixel_values", pixel_values);
     encoder.infer();
