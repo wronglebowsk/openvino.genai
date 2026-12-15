@@ -515,10 +515,16 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_reserve_linear_attenti
             for (const auto& seq : running_seqs) {
                 const uint64_t seq_id = seq->get_id();
                 const bool has_table = m_scheduler->has_linear_attention_block_table(seq_id);
+                const bool has_reusable_live_row =
+                    has_table && m_scheduler->has_reusable_linear_attention_live_row(seq_id);
                 if (!has_table) {
+                    // Sequence has no committed LA row yet; account for its initial row.
+                    ++num_unallocated_live_sequences;
+                } else if (!is_verifying && !has_reusable_live_row) {
+                    // Non-verifying sequence on a published/shared checkpoint may need one COW row.
                     ++num_unallocated_live_sequences;
                 }
-                if (is_verifying && (!has_table || !m_scheduler->has_reusable_linear_attention_live_row(seq_id))) {
+                if (is_verifying && !has_reusable_live_row) {
                     ++num_non_reusable_verifying_sequences;
                 }
             }
