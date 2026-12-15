@@ -505,6 +505,14 @@ public:
         return m_cache_orchestrator->has_block_table(seq_id);
     }
 
+    bool has_linear_attention_block_table(uint64_t seq_id) const {
+        return m_cache_orchestrator->has_linear_attention_block_table(seq_id);
+    }
+
+    bool has_reusable_linear_attention_live_row(uint64_t seq_id) const {
+        return m_cache_orchestrator->has_reusable_linear_attention_live_row(seq_id);
+    }
+
     void free_sequence(uint64_t seq_id) {
         m_cache_orchestrator->free_sequence(seq_id);
     }
