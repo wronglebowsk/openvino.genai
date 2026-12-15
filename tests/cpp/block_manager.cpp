@@ -2230,11 +2230,56 @@ TEST(TestBlockManager, KvPrefixEvictionPrefersTailBlocksAndPreservesPrefixRoot) 
     EXPECT_EQ(block_manager.num_free_blocks(), 6u);
 }
 
-TEST(TestBlockManager, TemporaryAllocationRefreshesTimestampSoColdPromptsAreNotEvictedBeforeOlderHitPrompts) {
+TEST(TestBlockManager, LatestOnlyPrefixEvictionPrefersShallowerCheckpointOnEqualTimestamp) {
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(/*num_blocks=*/3,
+                                          /*enable_prefix_caching=*/true,
+                                          block_size,
+                                          /*num_layers=*/1,
+                                          /*fixed_blocks_per_sequence=*/0,
+                                          /*restore_latest_prefix_block_only=*/true);
+
+    // Publish both depth-4 and depth-8 checkpoints of prompt A in one batch so they share an identical timestamp.
+    const std::vector<int64_t> prompt_a = {0, 1, 2, 3, 4, 5, 6, 7};
+    auto group_a = create_sequence_group(prompt_a, 215);
+    auto seq_a = group_a->get_running_sequences().front();
+    seq_a->set_prefix_cache_policy(prompt_a.size());
+    group_a->schedule_tokens(prompt_a.size());
+    block_manager.append_slots(group_a);
+    group_a->finish_iteration();
+    block_manager.publish_completed_blocks(seq_a, 0, prompt_a.size());
+    block_manager.free_sequence(seq_a->get_id());
+
+    // Prompt B needs 2 blocks (1 fresh + 1 evicted from A). Latest-only tie-breaking must evict depth 4 first,
+    // preserving the deeper depth-8 checkpoint.
+    const std::vector<int64_t> prompt_b = {100, 101, 102, 103, 104, 105, 106, 107};
+    auto group_b = create_sequence_group(prompt_b, 216);
+    auto seq_b = group_b->get_running_sequences().front();
+    seq_b->set_prefix_cache_policy(prompt_b.size());
+    group_b->schedule_tokens(prompt_b.size());
+    block_manager.append_slots(group_b);
+    group_b->finish_iteration();
+    block_manager.publish_completed_blocks(seq_b, 0, prompt_b.size());
+    block_manager.free_sequence(seq_b->get_id());
+
+    auto restore_a = create_sequence_group(prompt_a, 217);
+    restore_a->get_running_sequences().front()->set_prefix_cache_policy(prompt_a.size());
+    ASSERT_TRUE(block_manager.restore_cached_blocks(restore_a));
+    EXPECT_EQ(restore_a->get_num_processed_tokens(), prompt_a.size() - 1);
+    block_manager.free_sequence(restore_a->get_running_sequences().front()->get_id());
+    EXPECT_EQ(block_manager.num_free_blocks(), 3u);
+}
+
+TEST(TestBlockManager, DeferredPublishRefreshesTimestampSoColdPromptsAreNotEvictedBeforeOlderHitPrompts) {
     constexpr size_t block_size = 4;
     ov::genai::BlockManager block_manager(/*num_blocks=*/3, /*enable_prefix_caching=*/true, block_size);
+    const auto init_ts = std::chrono::steady_clock::now();
 
-    // Prompt A (1 block) runs and gets a hit (sets T_hit).
+    // Advance the monotonic clock past construction time so A's hit timestamp is strictly newer than initial block creation.
+    while (std::chrono::steady_clock::now() <= init_ts) {
+    }
+
+    // Prompt A (1 block) runs and gets a hit (sets T_hit > init_ts).
     const std::vector<int64_t> prompt_a = {1, 2, 3, 4};
     auto group_a = create_sequence_group(prompt_a, 220);
     auto seq_a = group_a->get_running_sequences().front();
@@ -2248,13 +2293,16 @@ TEST(TestBlockManager, TemporaryAllocationRefreshesTimestampSoColdPromptsAreNotE
     auto hit_a = create_sequence_group(prompt_a, 221);
     hit_a->get_running_sequences().front()->set_prefix_cache_policy(prompt_a.size());
     ASSERT_TRUE(block_manager.restore_cached_blocks(hit_a));
-    // Force A's hit timestamp slightly in the past so B's subsequent publication is strictly newer.
-    block_manager.get_block_table(hit_a->get_running_sequences().front()->get_id(), 0)
-        .front()
-        ->set_timestamp(std::chrono::steady_clock::now() - std::chrono::seconds(5));
+    const auto hit_ts =
+        block_manager.get_block_table(hit_a->get_running_sequences().front()->get_id(), 0).front()->get_timestamp();
+    EXPECT_GT(hit_ts, init_ts);
     block_manager.free_sequence(hit_a->get_running_sequences().front()->get_id());
 
-    // Prompt B (1 block) runs COLD via temporary allocation (MTP path) after A.
+    // Advance past A's hit timestamp so B's subsequent allocation + publication is strictly newer than hit_ts.
+    while (std::chrono::steady_clock::now() <= hit_ts) {
+    }
+
+    // Prompt B (1 block) runs COLD via unpublished allocation + deferred publication (MTP / finite-limit path) after A.
     const std::vector<int64_t> prompt_b = {10, 11, 12, 13};
     auto group_b = create_sequence_group(prompt_b, 222);
     auto seq_b = group_b->get_running_sequences().front();
