@@ -496,6 +496,9 @@ class ModelRunner {
 
     bool m_has_token_type_ids_input = false;
     bool m_has_sampled_tokens_indices = false;
+    // Names the request has no tensor for, so _get_or_resize_tensor() does not look them up (and throw) on every step
+    std::set<std::string> m_missing_tensor_names;
+
 public:
     /**
      * Constructs the ModelRunner.
@@ -1912,12 +1915,16 @@ private:
                                    const ov::Shape& required_shape,
                                    ov::element::Type element_type) {
        if (!cached_tensor) {
+            if (m_missing_tensor_names.count(tensor_name) != 0) {
+                return ov::Tensor(element_type, required_shape);
+            }
             // If cached tensor is not initialized, try to get the tensor from the m_request.
             try {
                 cached_tensor = m_request.get_tensor(tensor_name);
             } catch (const ov::Exception&) {
                 // Fall back to default construction methods when exception occurs.
                 // For example, score_aggregation_window may not be used by a model but a Tensor is required for following operation.
+                m_missing_tensor_names.insert(tensor_name);
                 return ov::Tensor(element_type, required_shape);
             }
        }
