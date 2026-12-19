@@ -738,3 +738,59 @@ TEST(TestModelRunnerHiddenStateImport, reuses_overwrites_and_reclaims_hidden_sta
     EXPECT_NE(small_tensor.data(), large_tensor.data());
     EXPECT_EQ(tensor_values<float>(small_tensor), tensor_values<float>(one_row));
 }
+
+TEST(TestSequenceGroupSharedEmbeds, MainAndDraftRoiShareAndReleaseBuffer) {
+    struct TrackingAllocator {
+        std::shared_ptr<bool> deallocated = std::make_shared<bool>(false);
+        void* allocate(const size_t bytes, const size_t alignment) {
+            return ::operator new(bytes, std::align_val_t{alignment});
+        }
+        void deallocate(void* handle, const size_t bytes, const size_t alignment) noexcept {
+            *deallocated = true;
+            ::operator delete(handle, bytes, std::align_val_t{alignment});
+        }
+        bool is_equal(const TrackingAllocator& other) const {
+            return deallocated == other.deallocated;
+        }
+    };
+
+    constexpr size_t prompt_len = 300;
+    constexpr size_t hidden_size = 8;
+    TrackingAllocator allocator;
+    ov::Tensor shared_embeds(ov::element::f32, {1, prompt_len, hidden_size}, ov::Allocator{allocator});
+    std::iota(shared_embeds.data<float>(), shared_embeds.data<float>() + shared_embeds.get_size(), 1.0f);
+    const float* base_ptr = shared_embeds.data<const float>();
+
+    auto [start_coord, end_coord] = ov::genai::utils::make_roi(shared_embeds.get_shape(), 1, 1, prompt_len);
+    ov::Tensor draft_roi(shared_embeds, start_coord, end_coord);
+    ASSERT_TRUE(draft_roi.is_continuous());
+
+    auto main_group = std::make_shared<SequenceGroup>(
+        0, shared_embeds, utils::get_greedy_config(), std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+        /*share_input_embeds=*/true);
+    auto draft_group = std::make_shared<SequenceGroup>(
+        1, draft_roi, utils::get_greedy_config(), std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+        /*share_input_embeds=*/true);
+
+    // Drop caller handles so only main_group and draft_group own the allocation.
+    shared_embeds = ov::Tensor();
+    draft_roi = ov::Tensor();
+    ASSERT_FALSE(*allocator.deallocated);
+
+    EXPECT_EQ(main_group->get_input_embeds_data(), base_ptr);
+    EXPECT_EQ(draft_group->get_input_embeds_data(), base_ptr + hidden_size);
+
+    const uint64_t main_hash_before = main_group->get_running_sequences()[0]->get_hash(288, 16);
+    const uint64_t draft_hash_before = draft_group->get_running_sequences()[0]->get_hash(288, 16);
+
+    main_group->release_prompt_memory();
+    EXPECT_FALSE(main_group->has_input_embeds_data());
+    EXPECT_FALSE(*allocator.deallocated);  // draft_group still owns its ROI view
+    EXPECT_EQ(main_group->get_running_sequences()[0]->get_hash(288, 16), main_hash_before);
+    EXPECT_EQ(draft_group->get_input_embeds_data()[0], static_cast<float>(hidden_size + 1));
+
+    draft_group->release_prompt_memory();
+    EXPECT_FALSE(draft_group->has_input_embeds_data());
+    EXPECT_TRUE(*allocator.deallocated);
+    EXPECT_EQ(draft_group->get_running_sequences()[0]->get_hash(288, 16), draft_hash_before);
+}

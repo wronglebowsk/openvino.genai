@@ -759,9 +759,16 @@ ov::Tensor InputsEmbedderQwen3VL::get_inputs_embeds(
         }
 
         set_cached_text_embeds(text_embeds);
-        ov::Tensor inputs_embeds(text_embeds.get_element_type(), text_embeds.get_shape());
-        std::memcpy(inputs_embeds.data(), text_embeds.data(), text_embeds.get_byte_size());
-        return inputs_embeds;
+        const bool aliases_request_buf =
+            !text_embeds || text_embeds.is<ov::RemoteTensor>() ||
+            (req.cpu_tensor && !req.cpu_tensor.is<ov::RemoteTensor>() &&
+             req.cpu_tensor.get_size() > 0 && text_embeds.data() == req.cpu_tensor.data());
+        if (aliases_request_buf) {
+            ov::Tensor inputs_embeds(text_embeds.get_element_type(), text_embeds.get_shape());
+            std::memcpy(inputs_embeds.data(), text_embeds.data(), text_embeds.get_byte_size());
+            return inputs_embeds;
+        }
+        return text_embeds;
     }
 
     if (recalculate_merged_embeddings) {

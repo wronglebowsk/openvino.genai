@@ -1016,6 +1016,7 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
             }
         }
         PerfMetrics::emplace_duration(metrics.vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
+        ScopedShareInputEmbeds share_embeds_scope;
         handle = add_request(
             request_id,
             inputs,

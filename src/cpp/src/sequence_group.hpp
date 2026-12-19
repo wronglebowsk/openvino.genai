@@ -626,6 +626,30 @@ public:
     }
 };
 
+// Scoped RAII marker indicating that the caller already owns an immutable host input_embeds tensor
+// and SequenceGroup construction on the current thread may share it without copying.
+struct ScopedShareInputEmbeds {
+    bool prev;
+    explicit ScopedShareInputEmbeds(bool enable = true) : prev(flag()) {
+        flag() = enable;
+    }
+    ~ScopedShareInputEmbeds() {
+        flag() = prev;
+    }
+    ScopedShareInputEmbeds(const ScopedShareInputEmbeds&) = delete;
+    ScopedShareInputEmbeds& operator=(const ScopedShareInputEmbeds&) = delete;
+
+    static bool active() {
+        return flag();
+    }
+
+private:
+    static bool& flag() {
+        static thread_local bool s_share_input_embeds = false;
+        return s_share_input_embeds;
+    }
+};
+
 // contains a list of Sequences in generic case (beam search or parallel sampling)
 // - each sequence shares the same prompt and KV-caches for prompt
 // - in case of beam search each sequence also shares specific part of generic phase
@@ -635,7 +659,7 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     std::vector<Sequence::Ptr> m_sequences;
     ov::genai::GenerationConfig m_sampling_params;
     TokenIds m_prompt_ids;
-    std::vector<float> m_input_embeds_flat;
+    ov::Tensor m_input_embeds_tensor;
     size_t m_prompt_len = 0;
     size_t m_hidden_size = 0;
     size_t m_prompt_embed_digest_width = 0;
@@ -724,7 +748,8 @@ public:
                   const std::optional<std::unordered_map<std::string, ov::Tensor>>& lm_extra_inputs = std::nullopt,
                   const std::optional<ov::Tensor>& position_ids = std::nullopt,
                   const std::optional<int64_t>& rope_delta = std::nullopt,
-                  const std::optional<ov::Tensor>& prompt_ids = std::nullopt)
+                  const std::optional<ov::Tensor>& prompt_ids = std::nullopt,
+                  bool share_input_embeds = false)
         : SequenceGroup(request_id, sampling_params) {
         size_t prompt_len;
         size_t hidden_size = 0;
@@ -743,10 +768,14 @@ public:
         } else if (input_ids.get_element_type() == ov::element::f32) {
             hidden_size = input_ids.get_shape()[2];
             m_hidden_size = hidden_size;
-            m_input_embeds_flat.resize(prompt_len * hidden_size);
-            std::memcpy(m_input_embeds_flat.data(),
-                        input_ids.data<const float>(),
-                        prompt_len * hidden_size * sizeof(float));
+            if (share_input_embeds && input_ids.is_continuous() && !input_ids.is<ov::RemoteTensor>()) {
+                m_input_embeds_tensor = input_ids;
+            } else {
+                m_input_embeds_tensor = ov::Tensor(ov::element::f32, {1, prompt_len, hidden_size});
+                std::memcpy(m_input_embeds_tensor.data<float>(),
+                            input_ids.data<const float>(),
+                            prompt_len * hidden_size * sizeof(float));
+            }
             if (prompt_ids.has_value()) {
                 const ov::Tensor& tokens = prompt_ids.value();
                 OPENVINO_ASSERT(tokens.get_element_type() == ov::element::i64);
@@ -1126,11 +1155,11 @@ public:
 
     const float* get_input_embeds_data() const {
         OPENVINO_ASSERT(m_sequence_group_type == SequenceGroupType::EMBEDDINGS);
-        return m_input_embeds_flat.data();
+        return has_input_embeds_data() ? m_input_embeds_tensor.data<const float>() : nullptr;
     }
 
     bool has_input_embeds_data() const {
-        return !m_input_embeds_flat.empty();
+        return static_cast<bool>(m_input_embeds_tensor) && m_input_embeds_tensor.get_size() > 0;
     }
 
     size_t get_prompt_embed_digest_width() const {
@@ -1174,16 +1203,17 @@ public:
         m_ngram_embeddings = ov::Tensor();
         m_ngram_prompt_initial_history = ov::Tensor();
 
-        if (!m_input_embeds_flat.empty() && m_prompt_len > 256) {
+        if (has_input_embeds_data() && m_prompt_len > 256) {
             m_prompt_embed_digest_width = Sequence::get_reduced_embedding_size(m_hidden_size);
             m_prompt_embed_digests_flat.resize(m_prompt_len * m_prompt_embed_digest_width);
+            const float* embeds_data = get_input_embeds_data();
             for (size_t prompt_idx = 0; prompt_idx < m_prompt_len; ++prompt_idx) {
                 Sequence::reduce_embedding_into(
-                    m_input_embeds_flat.data() + prompt_idx * m_hidden_size,
+                    embeds_data + prompt_idx * m_hidden_size,
                     m_hidden_size,
                     m_prompt_embed_digests_flat.data() + prompt_idx * m_prompt_embed_digest_width);
             }
-            std::vector<float>().swap(m_input_embeds_flat);
+            m_input_embeds_tensor = ov::Tensor();
         }
 
         for (auto& seq : m_sequences) {

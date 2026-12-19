@@ -15,6 +15,7 @@
 
 namespace {
 constexpr size_t kDecodeStagingTokens = 64;
+constexpr size_t kCpuPrefillChunkTokens = 2048;
 constexpr size_t kOversizedCpuTensorBytes = 4 * 1024 * 1024;
 }  // namespace
 
@@ -46,10 +47,16 @@ void EmbeddingsModel::init_requests_queue(ov::CompiledModel& compiled, const std
 
     m_embeddings_requests_queue = std::make_unique<CircularBufferQueue<EmbeddingsRequest>>(
         queue_len,
-        [&compiled, remote_ctx, init_hidden, out_type]() mutable -> EmbeddingsRequest {
+        [&compiled, remote_ctx, init_hidden, out_type, has_hidden = (m_hidden_size > 0)]() mutable -> EmbeddingsRequest {
             EmbeddingsRequest req;
             req.ireq = compiled.create_infer_request();
-            req.cpu_tensor = req.ireq.get_output_tensor();
+            if (has_hidden) {
+                req.cpu_tensor = remote_ctx
+                                     ? remote_ctx.create_host_tensor(out_type, {1, kDecodeStagingTokens, init_hidden})
+                                     : ov::Tensor(out_type, {1, kDecodeStagingTokens, init_hidden});
+            } else {
+                req.cpu_tensor = req.ireq.get_output_tensor();
+            }
             if (!remote_ctx) {
                 req.remote_tensor = req.cpu_tensor;
                 return req;
@@ -115,8 +122,8 @@ ov::Tensor EmbeddingsModel::infer(EmbeddingsRequest& req, const ov::Tensor& inpu
                              : ov::Tensor(m_output_type, {1, kDecodeStagingTokens, init_hidden});
     }
 
-    req.ireq.set_input_tensor(input_idx);
     if (return_remote_tensor) {
+        req.ireq.set_input_tensor(input_idx);
         if (m_remote_context && has_known_2d_shape) {
             req.remote_tensor.set_shape(expected_out_shape);
         }
@@ -125,15 +132,37 @@ ov::Tensor EmbeddingsModel::infer(EmbeddingsRequest& req, const ov::Tensor& inpu
         return req.ireq.get_output_tensor();
     }
 
-    // For large prefill prompts on GPU, DMA directly into cached host RAM instead of growing a pinned
-    // write-combined USM host buffer that stalls subsequent CPU merges/copies and holds WDDM memory.
-    if (m_remote_context && has_known_2d_shape && input_idx.get_size() > kDecodeStagingTokens) {
+    // For large prefill prompts (>64 tokens), always write into a caller-owned host tensor rather than growing
+    // req.cpu_tensor. On CPU/AUTO(CPU) (no remote context), run in fixed-size chunks so the CPU plugin's
+    // internal Gather/postprocess buffers stay bounded (~16 MiB) instead of permanently retaining a full-prompt
+    // high-water-mark allocation, and detach req.ireq from the returned tensor before returning.
+    if (has_known_2d_shape && input_idx.get_size() > kDecodeStagingTokens) {
         ov::Tensor host_result(m_output_type, expected_out_shape);
-        req.ireq.set_output_tensor(host_result);
-        req.ireq.infer();
+        if (!m_remote_context && in_shape[0] == 1 && in_shape[1] > kCpuPrefillChunkTokens &&
+            input_idx.is_continuous()) {
+            for (size_t offset = 0; offset < in_shape[1]; offset += kCpuPrefillChunkTokens) {
+                const size_t chunk = std::min(kCpuPrefillChunkTokens, in_shape[1] - offset);
+                ov::Tensor in_chunk(input_idx, {0, offset}, {1, offset + chunk});
+                ov::Tensor out_chunk(host_result, {0, offset, 0}, {1, offset + chunk, m_hidden_size});
+                req.ireq.set_input_tensor(in_chunk);
+                req.ireq.set_output_tensor(out_chunk);
+                req.ireq.infer();
+            }
+        } else {
+            req.ireq.set_input_tensor(input_idx);
+            req.ireq.set_output_tensor(host_result);
+            req.ireq.infer();
+        }
+        if (req.cpu_tensor && req.cpu_tensor.get_size() > 0) {
+            req.ireq.set_output_tensor(req.cpu_tensor);
+        }
+        if (in_shape[0] == 1) {
+            req.ireq.set_input_tensor(ov::Tensor(input_idx.get_element_type(), {1, 1}));
+        }
         return host_result;
     }
 
+    req.ireq.set_input_tensor(input_idx);
     if (has_known_2d_shape && req.cpu_tensor) {
         req.cpu_tensor.set_shape(expected_out_shape);
     }

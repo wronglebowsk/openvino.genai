@@ -398,7 +398,8 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
                                                          lm_extra_inputs,
                                                          position_ids,
                                                          rope_delta,
-                                                         prompt_ids);
+                                                         prompt_ids,
+                                                         ScopedShareInputEmbeds::active());
     }
     else {
         sequence_group = std::make_shared<SequenceGroup>(request_id,

@@ -175,11 +175,20 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
 
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     GenerationConfig draft_sampling_params = make_draft_generation_config(sampling_params);
+    // Ensure a single immutable host buffer is shared between main and draft SequenceGroups (via a
+    // zero-copy ROI slice for draft) rather than copying the full prompt embeddings twice.
+    ov::Tensor shared_embeds;
+    if (ScopedShareInputEmbeds::active() && input_ids.is_continuous() && !input_ids.is<ov::RemoteTensor>()) {
+        shared_embeds = input_ids;
+    } else {
+        shared_embeds = ov::Tensor(input_ids.get_element_type(), input_ids.get_shape());
+        input_ids.copy_to(shared_embeds);
+    }
     // Draft gets shifted embeds only; VLM extras belong to the main model.
-    ov::Tensor draft_input_embeds = create_draft_input_embeds(input_ids);
+    ov::Tensor draft_input_embeds = create_draft_input_embeds(shared_embeds);
     OPENVINO_ASSERT(!m_main_pipeline->is_prefix_caching_enabled() ||
                         (prompt_ids.has_value() && prompt_ids->get_element_type() == ov::element::i64 &&
-                         prompt_ids->get_size() == input_ids.get_shape()[1]),
+                         prompt_ids->get_size() == shared_embeds.get_shape()[1]),
                     "MTP prefix caching requires built-in prompt preparation with one token ID per embedding");
     OPENVINO_ASSERT(sampling_params.is_greedy_decoding() || !m_main_pipeline->is_prefix_caching_enabled() ||
                         !m_main_pipeline->has_linear_attention_cache() || sampling_params.is_multinomial(),
@@ -192,17 +201,21 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
     // ModelRunner uses them only for a draft with M-RoPE position_ids, other drafts get sequential positions.
     ov::Tensor main_position_ids;
     if (m_draft_pipeline->has_mrope_position_ids()) {
-        main_position_ids = m_inputs_embedder->get_position_ids(input_ids.get_shape()[1], 0).first;
+        main_position_ids = m_inputs_embedder->get_position_ids(shared_embeds.get_shape()[1], 0).first;
     }
     try {
+        ScopedShareInputEmbeds share_embeds_scope;
         if (main_position_ids) {
             m_inputs_embedder->set_position_ids(create_draft_position_ids(main_position_ids));
         }
-        m_draft_generations.insert_or_assign(request_id, m_draft_pipeline->add_request(request_id, draft_input_embeds, draft_sampling_params));
+        m_draft_generations.insert_or_assign(
+            request_id,
+            m_draft_pipeline->add_request(request_id, draft_input_embeds, draft_sampling_params));
         if (main_position_ids) {
             m_inputs_embedder->set_position_ids(main_position_ids);
         }
-        auto main_handle = m_main_pipeline->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
+        auto main_handle = m_main_pipeline->add_request(
+            request_id, shared_embeds, sampling_params, std::move(prompt_ids), std::move(lm_extra_inputs));
         align_request_pair_processed_prefix(request_id);
         return main_handle;
     } catch (...) {
@@ -276,7 +289,8 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
             m_inputs_embedder->set_rope_delta(*rope_delta);
         }
         lm_extra_inputs = m_inputs_embedder->get_lm_extra_inputs();
-        return add_request(request_id, inputs_embeds, sampling_params, prompt_ids, std::move(lm_extra_inputs));
+        ScopedShareInputEmbeds share_embeds_scope;
+        return add_request(request_id, inputs_embeds, sampling_params, std::move(prompt_ids), std::move(lm_extra_inputs));
     }
 }
 
